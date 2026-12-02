@@ -335,7 +335,7 @@ def fetch_live_tuya_status(d_id, d_type, switch_channel="auto"):
     return False, "OFF", None, None, None
 
 # --- FUNKTION FÖR ATT RITA GRAF ---
-def render_el_chart(times_ext, prices_ext, temp_ext, schedule_data, is_thermostat, current_device, chart_key, history_df=None, current_time_marker=None):
+def render_el_chart(times_ext, prices_ext, temp_ext, schedule_data, is_thermostat, current_device, chart_key, history_df=None, current_time_marker=None, quarter_modes=None, highlight_forced=False):
     fig = make_subplots(specs=[[{"secondary_y": True}]])
     
     # 1. Elpriskurva (Vänster axel - yaxis1)
@@ -411,9 +411,13 @@ def render_el_chart(times_ext, prices_ext, temp_ext, schedule_data, is_thermosta
             )
         else:
             on_vals = [None] * len(times_ext)
+            forced_on_vals = [None] * len(times_ext)
             off_vals = [None] * len(times_ext)
+            forced_off_vals = [None] * len(times_ext)
             trans_x = []
             trans_y = []
+
+            modes_96 = quarter_modes if (quarter_modes and len(quarter_modes) >= 96) else ["auto"] * 96
 
             for i in range(len(times_ext)):
                 is_on_current = (i < 96 and schedule_data[i])
@@ -421,9 +425,18 @@ def render_el_chart(times_ext, prices_ext, temp_ext, schedule_data, is_thermosta
                 
                 # Ritar plupp vid kvartens start OCH vid kvartens slut (övergången)
                 if is_on_current or is_on_prev:
-                    on_vals[i] = 1.0
+                    active_mode_on = modes_96[i] if is_on_current else modes_96[min(i-1, 95)]
+                    if highlight_forced and active_mode_on == "forced_on":
+                        forced_on_vals[i] = 1.0
+                    else:
+                        on_vals[i] = 1.0
+
                 if (i < 96 and not schedule_data[i]) or (i > 0 and not schedule_data[min(i-1, 95)]):
-                    off_vals[i] = 0.0
+                    active_mode_off = modes_96[i] if (i < 96 and not schedule_data[i]) else modes_96[min(i-1, 95)]
+                    if highlight_forced and active_mode_off == "forced_off":
+                        forced_off_vals[i] = 0.0
+                    else:
+                        off_vals[i] = 0.0
 
                 if i > 0 and (schedule_data[min(i, 95)] != schedule_data[min(i-1, 95)]):
                     trans_x.extend([times_ext[i], times_ext[i], None])
@@ -442,12 +455,26 @@ def render_el_chart(times_ext, prices_ext, temp_ext, schedule_data, is_thermosta
                     marker=dict(size=9, color="#2ecc71", symbol="circle"), yaxis="y3"
                 )
             )
+            if highlight_forced and any(v is not None for v in forced_on_vals):
+                fig.add_trace(
+                    go.Scatter(
+                        x=times_ext, y=forced_on_vals, name="Forcerad PÅ 🟡", mode="markers",
+                        marker=dict(size=9, color="#facc15", symbol="circle"), yaxis="y3"
+                    )
+                )
             fig.add_trace(
                 go.Scatter(
                     x=times_ext, y=off_vals, name="AV 🔴", mode="markers",
                     marker=dict(size=9, color="#e74c3c", symbol="circle"), yaxis="y3"
                 )
             )
+            if highlight_forced and any(v is not None for v in forced_off_vals):
+                fig.add_trace(
+                    go.Scatter(
+                        x=times_ext, y=forced_off_vals, name="Forcerad AV 🔵", mode="markers",
+                        marker=dict(size=9, color="#38bdf8", symbol="circle"), yaxis="y3"
+                    )
+                )
 
     fig.update_layout(
         hovermode="x unified", 
@@ -537,6 +564,7 @@ with tab_dash:
     if len(base_schedule_today) < 96:
         base_schedule_today.extend([False] * (96 - len(base_schedule_today)))
     hybrid_schedule_today = list(base_schedule_today[:96])
+    quarter_modes_today = ["auto"] * 96
 
     if history and current_house and current_device and current_device.get("type") != "sensor":
         h_name_target = current_house.get("name")
@@ -556,13 +584,20 @@ with tab_dash:
                     q_idx = (hh * 4) + (mm // 15)
                     if 0 <= q_idx < 96:
                         st_str = str(h_item.get("status", ""))
+                        reason_str = str(h_item.get("reason", ""))
+                        is_forced_on = any(tag in reason_str for tag in ("Tvingar PÅ", "Tvinga PÅ", "Tvinga HÖG", "Köldskydd"))
+                        is_forced_off = any(tag in reason_str for tag in ("Stänger AV", "Stäng AV", "Tvinga LÅG"))
+
                         if is_therm_dev and st_str.endswith("°C"):
                             val_c = float(st_str.replace("°C", "").strip())
                             hybrid_schedule_today[q_idx] = (val_c >= t_mid)
+                            quarter_modes_today[q_idx] = "forced_on" if is_forced_on else ("forced_off" if is_forced_off else "auto")
                         elif st_str == "ON":
                             hybrid_schedule_today[q_idx] = True
+                            quarter_modes_today[q_idx] = "forced_on" if is_forced_on else "auto"
                         elif st_str == "OFF":
                             hybrid_schedule_today[q_idx] = False
+                            quarter_modes_today[q_idx] = "forced_off" if is_forced_off else "auto"
                 except Exception:
                     pass
 
@@ -587,8 +622,18 @@ with tab_dash:
     c4.metric("Besparing (utfall + prognos)", f"{active_saving_pct:.1f} %")
 
     st.divider()
-    st.markdown("### 📈 Dagens Elpris, Utetemperatur & Driftstatus (Kvart för Kvart)")
-    st.caption("Visar **faktiskt loggat utfall** fram till `Nu` och **planerat PuLP-schema** för resten av dygnet (med reservation för elementets inbyggda termostat).")
+    chart_hdr_col1, chart_hdr_col2 = st.columns([3, 1.2])
+    with chart_hdr_col1:
+        st.markdown("### 📈 Dagens Elpris, Utetemperatur & Driftstatus (Kvart för Kvart)")
+        st.caption("Visar **faktiskt loggat utfall** fram till `Nu` och **planerat PuLP-schema** för resten av dygnet (med reservation för elementets inbyggda termostat).")
+    with chart_hdr_col2:
+        st.markdown("<br>", unsafe_allow_html=True)
+        highlight_forced = st.checkbox(
+            "🎨 Markera forcerad PÅ/AV",
+            value=False,
+            key="dash_highlight_forced",
+            help="Färglägger kvartar där klimatreglering eller manuell överstyrning tvingat PÅ (gul) eller AV (isblå)."
+        )
     
     if current_house and today_prices and len(today_prices) == 96:
         # Läs sparad 24h-prognos direkt från Gist (inga externa API-anrop vid sidladdning/husbyte)
@@ -618,7 +663,11 @@ with tab_dash:
                                          (df_h['device'] == current_device.get('name')) & 
                                          (df_h['timestamp'].str.startswith(today_str))]
 
-        render_el_chart(times_ext, prices_ext, temp_ext, hybrid_schedule_today, is_therm, current_device, "chart_dashboard", history_df=device_history_df, current_time_marker=now_marker)
+        render_el_chart(
+            times_ext, prices_ext, temp_ext, hybrid_schedule_today, is_therm, current_device,
+            "chart_dashboard", history_df=device_history_df, current_time_marker=now_marker,
+            quarter_modes=quarter_modes_today, highlight_forced=highlight_forced
+        )
 
     st.divider()
     hdr_col1, hdr_col2 = st.columns([3, 1])
