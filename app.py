@@ -335,7 +335,7 @@ def fetch_live_tuya_status(d_id, d_type, switch_channel="auto"):
     return False, "OFF", None, None, None
 
 # --- FUNKTION FÖR ATT RITA GRAF ---
-def render_el_chart(times_ext, prices_ext, temp_ext, schedule_data, is_thermostat, current_device, chart_key, history_df=None):
+def render_el_chart(times_ext, prices_ext, temp_ext, schedule_data, is_thermostat, current_device, chart_key, history_df=None, current_time_marker=None):
     fig = make_subplots(specs=[[{"secondary_y": True}]])
     
     # 1. Elpriskurva (Vänster axel - yaxis1)
@@ -472,6 +472,19 @@ def render_el_chart(times_ext, prices_ext, temp_ext, schedule_data, is_thermosta
         )
     )
     
+    if current_time_marker and current_time_marker in times_ext:
+        fig.add_trace(
+            go.Scatter(
+                x=[current_time_marker, current_time_marker],
+                y=[0.0, 1.0],
+                name="Nu",
+                mode="lines",
+                line=dict(color="rgba(255, 255, 255, 0.45)", width=1.5, dash="dash"),
+                hoverinfo="skip",
+                yaxis="y3"
+            )
+        )
+
     fig.update_yaxes(title_text="Elpris (öre/kWh)", secondary_y=False)
     st.plotly_chart(fig, width="stretch", key=chart_key)
 
@@ -519,6 +532,40 @@ with tab_dash:
     elif outside_temp is None:
         outside_temp = 0.0
     
+    # Kombinerat schema för idag: faktiska loggade utfall hittills + planerat PuLP-schema för resten av dygnet
+    base_schedule_today = list(current_house.get("daily_schedule", [False]*96)) if current_house else [False]*96
+    if len(base_schedule_today) < 96:
+        base_schedule_today.extend([False] * (96 - len(base_schedule_today)))
+    hybrid_schedule_today = list(base_schedule_today[:96])
+
+    if history and current_house and current_device and current_device.get("type") != "sensor":
+        h_name_target = current_house.get("name")
+        d_name_target = current_device.get("name")
+        is_therm_dev = (current_device.get("type") == "thermostat")
+        t_mid = (float(current_device.get("target_temp_high", 10.0)) + float(current_device.get("target_temp_low", 6.0))) / 2.0
+
+        for h_item in history:
+            if (
+                h_item.get("house") == h_name_target
+                and h_item.get("device") == d_name_target
+                and str(h_item.get("timestamp", "")).startswith(today_str)
+            ):
+                try:
+                    time_part = h_item["timestamp"].split()[1]
+                    hh, mm = map(int, time_part.split(":"))
+                    q_idx = (hh * 4) + (mm // 15)
+                    if 0 <= q_idx < 96:
+                        st_str = str(h_item.get("status", ""))
+                        if is_therm_dev and st_str.endswith("°C"):
+                            val_c = float(st_str.replace("°C", "").strip())
+                            hybrid_schedule_today[q_idx] = (val_c >= t_mid)
+                        elif st_str == "ON":
+                            hybrid_schedule_today[q_idx] = True
+                        elif st_str == "OFF":
+                            hybrid_schedule_today[q_idx] = False
+                except Exception:
+                    pass
+
     avg_day_price = 0.0
     active_saving_pct = 0.0
     avg_active_price = 0.0
@@ -526,12 +573,8 @@ with tab_dash:
     if today_prices and len(today_prices) > 0:
         avg_day_price = sum(today_prices) / len(today_prices)
         
-        if current_house and current_house.get("daily_schedule"):
-            sched = current_house["daily_schedule"]
-            if isinstance(sched, list) and len(sched) > 0:
-                active_prices = [today_prices[i] for i in range(min(len(today_prices), len(sched))) if sched[i]]
-            else:
-                active_prices = []
+        if current_house and hybrid_schedule_today:
+            active_prices = [today_prices[i] for i in range(min(len(today_prices), len(hybrid_schedule_today))) if hybrid_schedule_today[i]]
             if active_prices:
                 avg_active_price = sum(active_prices) / len(active_prices)
                 if avg_day_price > 0:
@@ -540,15 +583,14 @@ with tab_dash:
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Utetemperatur", f"{outside_temp:.1f} °C")
     c2.metric("Elpris snitt (idag)", f"{avg_day_price:.1f} öre/kWh")
-    c3.metric("Planerat inköpspris", f"{avg_active_price:.1f} öre/kWh")
-    c4.metric("Planerad besparing", f"{active_saving_pct:.1f} %")
+    c3.metric("Inköpspris (utfall + prognos)", f"{avg_active_price:.1f} öre/kWh")
+    c4.metric("Besparing (utfall + prognos)", f"{active_saving_pct:.1f} %")
 
     st.divider()
     st.markdown("### 📈 Dagens Elpris, Utetemperatur & Driftstatus (Kvart för Kvart)")
+    st.caption("Visar **faktiskt loggat utfall** fram till `Nu` och **planerat PuLP-schema** för resten av dygnet (med reservation för elementets inbyggda termostat).")
     
     if current_house and today_prices and len(today_prices) == 96:
-        schedule_today = current_house.get("daily_schedule", [False]*96)
-        
         # Läs sparad 24h-prognos direkt från Gist (inga externa API-anrop vid sidladdning/husbyte)
         temp_forecast_today = current_house.get("temp_forecast_today")
         if not temp_forecast_today or len(temp_forecast_today) < 24:
@@ -564,6 +606,7 @@ with tab_dash:
         times_ext = times_96 + ["24:00"]
         prices_ext = list(today_prices) + [today_prices[-1]]
         temp_ext = list(temp_96_today) + [temp_96_today[-1]]
+        now_marker = f"{now.hour:02d}:{(now.minute // 15) * 15:02d}"
 
         is_therm = current_device.get("type") == "thermostat" if current_device else False
 
@@ -575,7 +618,7 @@ with tab_dash:
                                          (df_h['device'] == current_device.get('name')) & 
                                          (df_h['timestamp'].str.startswith(today_str))]
 
-        render_el_chart(times_ext, prices_ext, temp_ext, schedule_today, is_therm, current_device, "chart_dashboard", history_df=device_history_df)
+        render_el_chart(times_ext, prices_ext, temp_ext, hybrid_schedule_today, is_therm, current_device, "chart_dashboard", history_df=device_history_df, current_time_marker=now_marker)
 
     st.divider()
     hdr_col1, hdr_col2 = st.columns([3, 1])
