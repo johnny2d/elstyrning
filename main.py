@@ -1322,16 +1322,22 @@ def main():
                                 reason = f"[{dev_name}] Reservregel (Inget schema): Pris ({current_price:.1f} öre) vs pristak ({dev_price_cap:.1f} öre)"
 
                             if thermo_active and measured_room_temp is not None:
-                                # Anti-kortcykling: Om förra kvarten tvingades PÅ pga undertemp, värm upp till minst target - 0.2°C
-                                prev_under_temp = (len(dev_hist) > 0 and " < Mål (" in str(dev_hist[-1].get("reason", "")))
-                                if measured_room_temp < target_room_temp - 0.5 or (prev_under_temp and measured_room_temp < target_room_temp - 0.2):
+                                avg_p_today = (sum(prices_today) / len(prices_today)) if prices_today else current_price
+                                is_cheap_now = (current_price <= avg_p_today * 0.85)
+                                # Tillåt större fall (-1.5°C) vid normal/dyr el, toppa upp tidigt (-0.5°C) vid billig el
+                                allowed_drop = 0.5 if is_cheap_now else 1.5
+                                trigger_temp = target_room_temp - allowed_drop
+                                release_temp = trigger_temp + 0.3
+
+                                prev_under_temp = (len(dev_hist) > 0 and " -> Tvingar PÅ" in str(dev_hist[-1].get("reason", "")))
+                                if measured_room_temp < trigger_temp or (prev_under_temp and measured_room_temp < release_temp):
                                     should_be_on = True
-                                    reason = f"[{dev_name}] Klimatreglering: Rumstemp ({measured_room_temp:.1f}°C) < Mål ({target_room_temp:.1f}°C) -> Tvingar PÅ"
-                                elif measured_room_temp >= target_room_temp + 0.2:
+                                    reason = f"[{dev_name}] Klimatreglering: Rumstemp ({measured_room_temp:.1f}°C) < Gräns ({trigger_temp:.1f}°C, mål {target_room_temp:.1f}°C) -> Tvingar PÅ"
+                                elif measured_room_temp >= target_room_temp + 0.3:
                                     should_be_on = False
                                     reason = f"[{dev_name}] Klimatreglering: Måltemp nådd ({measured_room_temp:.1f}°C >= {target_room_temp:.1f}°C) -> Stänger AV"
                                 else:
-                                    reason += f" (Rumstemp OK: {measured_room_temp:.1f}°C, Mål: {target_room_temp:.1f}°C)"
+                                    reason += f" (Rumstemp OK: {measured_room_temp:.1f}°C, Mål: {target_room_temp:.1f}°C, gräns {trigger_temp:.1f}°C)"
                             elif thermo_id and not thermo_active:
                                 reason += " [⚠️ Termometer offline/låst - kör på PuLP-schema]"
 
